@@ -1,0 +1,1193 @@
+---
+title: "R code with explanation, for paper 'A flexible mixed-effects quantile regression model for censored data'"
+author: "Divan A. Burger, Sean van der Merwe, and Emmanuel Lesaffre"
+date: "`r format(Sys.Date(), '%Y-%m-%d')`"
+format: 
+  pdf:
+    toc: true
+    keep-tex: true
+    number-sections: true
+    geometry:
+      - top=20mm
+      - left=15mm
+      - bottom=20mm
+      - right=15mm
+default-image-extension: pdf
+execute: 
+  echo: true
+  fig-format: pdf
+  fig-width: 6.3
+  fig-height: 4
+  out-width: "6.3in"
+  out-height: "4in"
+bibliography: Bibliography.bib
+---
+
+**The purpose of this document is to provide and explain code for fitting and illustrating models of the type discussed in the paper.**
+
+Multiple models are implemented in this code and compared, as in the paper, under the assumption that the reader might want to do the same for their data and research problem.
+
+# Introduction to data set
+
+The ACTG 315 dataset, available in the *ushr* package, includes longitudinal measurements of HIV viral load (log$_{10}$ RNA copies/mL) over time. It features data on 46 patients, with the longest measurement recorded on Day 196 after baseline (Day 0). The first few rows are displayed here.
+
+```{r}
+#| echo: false
+kable <- function(...) {
+  if (nchar(knitr::opts_current$get("cache.path")) < 7) {
+    knitr::kable(..., format = "html", table.attr = "style = \"color: white;\"")
+  } else {
+    knitr::kable(...)
+  }
+}
+```
+
+```{r}
+actg315 <- ushr::actg315raw
+actg315 |> head() |> kable()
+```
+
+## Packages
+
+The *tidyverse* set of packages are loaded for easy access to *dplyr*, *ggplot2*, and *tidyr*. 
+
+Other packages are loaded as needed via "::" notation. These include packages used for running JAGS and manipulating the output. The citation information is provided selectively when the packages are used further along in this document.
+
+```{r}
+#| warning: false
+#| message: false
+#| results: hide
+options(scipen = 12)
+library(tidyverse)
+theme_set(theme_bw())
+```
+
+A seed is optionally set for consistent graphics. This does not guarantee perfectly consistent model fits though.
+
+```{r}
+set.seed(12345)
+```
+
+## Data exploration
+
+A few standard exploration options are presented here, although there are many relevant approaches. The reader can explore other methodologies.
+
+```{r}
+# Data transformation
+actg315$CD4 <- actg315$CD4/100
+actg315$RNA <- 10^(actg315$log10.RNA)
+actg315$threshold <- 1 - (actg315$RNA <= 100)
+actg315$log10.RNA.censored <- ifelse(actg315$RNA <= 100, 2, actg315$log10.RNA)
+actg315$PatientID <- actg315$Patid |> factor()
+actg315_long <- actg315 |>
+  pivot_longer(cols = c(log10.RNA., CD4), 
+               names_to = "Measure", 
+               values_to = "Value")
+```
+
+For interest, note that the median $\log_{10}$RNA on Day 0 was `r median(subset(actg315$log10.RNA., actg315$Day == 0))`.
+
+```{r data1}
+actg315_long |> ggplot(aes(x = Day, y = Value, group = PatientID, colour = PatientID)) +
+  geom_line(alpha = 0.6) +
+  scale_colour_viridis_d(option = "F") +
+  facet_wrap(~Measure, scales = "free_y") +
+  labs(x = "Time (Days)", y = "Value") +
+  theme(legend.position = "none")
+```
+
+```{r data2}
+actg315_long_filtered <- actg315_long[actg315_long$Measure == "log10.RNA.", ]
+
+actg315_long_filtered |> ggplot(aes(x = Day, y = Value, 
+                                    group = PatientID, colour = PatientID)) +
+  geom_line(linewidth = 0.5) +
+  scale_colour_viridis_d(option = "F") +
+  labs(x = "Day", y = expression(paste(log[10], " RNA Copies/mL"))) +
+  theme(legend.position = "none") +
+  geom_hline(yintercept = 2, colour = "purple", linetype = 2) + 
+  scale_x_continuous(breaks = seq(0, 1000, by = 14))
+```
+
+The horizontal line indicates the censoring point.
+
+A standard linear mixed model fit for the CD4 counts yields:
+
+```{r}
+model_cd4 <- lme4::lmer(CD4 ~ Day + (1 | Patid), data = actg315)
+summary(model_cd4)
+```
+
+And finally we prepare the data as needed for our Bayesian model fits:
+
+```{r}
+Data <- list(
+  N = length(unique(actg315$Patid)),
+  N_total = nrow(actg315),
+  id = actg315$Patid,
+  time = actg315$Day,
+  cd4 = actg315$CD4,
+  ones = rep(1, nrow(actg315)),
+  C = 1E100,
+  y = actg315$log10.RNA.censored,
+  censor = actg315$threshold
+)
+
+UncensoredIDX <- which(Data$censor == 1)
+ObsUncensored <- Data$y[UncensoredIDX]
+prop_cens <- mean(Data$censor == 0)
+```
+
+The proportion of observations censored is `r round(prop_cens, 3)`.
+
+# Introduction to models
+
+The dependent values are assumed to follow one of two quantile-parameterized distributions, conditional on explanatory factors that may include both fixed and random effects. The two distributions are the *skew Laplace distribution* and the *skew exponential power distribution*.
+
+## Skew Laplace distribution
+    
+Let $\mu$, $\sigma$, and $p_0$ specify the SL distribution, where $\mu$ is set to correspond to the $p_0^{th}$ quantile, $\sigma > 0$ is the scale parameter, and $p_0 \in \left(0,1\right)$ governs the skewness, see @GERACI2007.
+    
+The SL PDF is given by:
+
+$$f_{\text{SL}} \left(y \left| \mu, \sigma, p_0 \right.\right) = 
+        \begin{cases}
+        \displaystyle \frac{2 p_0 \left(1 - p_0\right)}{\sigma} \exp\left(\frac{2\left(y - \mu\right)\left(1 - p_0\right)}{\sigma}\right), & \text{if } y \leq \mu, \\
+        \displaystyle \frac{2 p_0 \left(1 - p_0\right)}{\sigma} \exp\left(-\frac{2 p_0 \left(y - \mu\right)}{\sigma}\right), & \text{if } y > \mu.
+        \end{cases}$$
+
+The corresponding CDF is:
+
+$$F_{\text{SL}} \left(y \left| \mu, \sigma, p_0 \right.\right) =
+        \begin{cases}
+        \displaystyle p_0 \exp\left(\frac{2\left(y - \mu\right)\left(1 - p_0\right)}{\sigma}\right), & \text{if } y \leq \mu, \\
+        \displaystyle 1 - \left(1 - p_0\right) \exp\left(-\frac{2 p_0 \left(y - \mu\right)}{\sigma}\right), & \text{if } y > \mu.
+        \end{cases}$$
+        
+The SL distribution has moderately heavy tails, and it does not include a separate parameter for adjusting tail behavior.
+    
+## Skew exponential power distribution
+    
+To achieve greater flexibility in both skewness and tail thickness while retaining an analytical CDF, one can adopt the SEP distribution. Let $\mu$ denote the $p_0^{th}$ quantile ($0<p_{0}<1$), $\sigma>0$ the scale, and $\kappa_{1},\kappa_{2}>0$ the left- and right-tail shape parameters. Following @zhu2009properties, the PDF is
+
+$$f_{\text{SEP}}\left(y \left| \mu, \sigma, \kappa_1, \kappa_2, p_0 \right.\right) =
+        \begin{cases}
+            \frac{1}{\sigma} \exp\left(-\frac{1}{\kappa_1}\left(\frac{\mu - y}{2p_0\sigma K_1}\right)^{\kappa_1}\right), & y \leq \mu, \\
+            \frac{1}{\sigma} \exp\left(-\frac{1}{\kappa_2}\left(\frac{y - \mu}{2\left(1 - p_0\right)\sigma K_2}\right)^{\kappa_2}\right), & y > \mu,
+        \end{cases}$$
+        
+where the normalizing constants are
+
+$$K_j = \frac{\kappa_j^{-1/\kappa_j}}{2 \Gamma\left(1 + \frac{1}{\kappa_j}\right)}, \quad j=1,2.$$
+
+The distribution satisfies:
+
+$$\int_{-\infty}^{\mu}f_{\text{SEP}}\left(y \left| \mu, \sigma, \kappa_1, \kappa_2, p_0 \right.\right)\mathrm{d}y = p_0,$$
+
+thus defining $\mu$ as the $p_0^{th}$ quantile.
+
+For $\kappa_{1}<2$, the left tail of the SEP distribution is heavier than a normal tail, and for $\kappa_{2}<2$, its right tail is heavier. When either shape parameter exceeds 2, the corresponding tail becomes lighter than the normal tail (with $\kappa_{1}=\kappa_{2}=2$ reproducing normal tails on both sides).
+    
+A corrected CDF derivation appears in the paper's supplementary material. It fixes a scaling error in the incomplete gamma term of the expression reported by @zhu2009properties. The resulting CDF is
+
+$$F_{\text{SEP}}\left(y \left| \mu, \sigma, \kappa_1, \kappa_2, p_0 \right.\right) =
+        \begin{cases}
+            p_0 \left(1 - G\left(\frac{1}{\kappa_1}\left(\frac{\mu - y}{2 p_0 \sigma K_1}\right)^{\kappa_1}, \frac{1}{\kappa_1}\right)\right), & y \leq \mu, \\
+            p_0 + \left(1 - p_0\right) G\left(\frac{1}{\kappa_2}\left(\frac{y - \mu}{2\left(1 - p_0\right) \sigma K_2}\right)^{\kappa_2}, \frac{1}{\kappa_2}\right), & y > \mu,
+        \end{cases}$$
+        
+where $G\left(a, b\right)$ is the regularized incomplete gamma function:
+
+$$G\left(a, b\right) = \frac{1}{\Gamma\left(b\right)} \int_{0}^{a} t^{b-1} e^{-t} \mathrm{d}t,$$
+
+with $\Gamma\left(b\right)$ as the standard gamma function:
+
+$$\Gamma\left(b\right) = \int_{0}^{\infty} t^{b-1} e^{-t}\mathrm{d}t.$$
+
+The SEP distribution reduces to a normal distribution with mean $\mu$ and standard deviation $\sigma/\sqrt{2\pi}$ when $p_0 = 0.5$ and $\kappa_1 = \kappa_2 = 2$. When $p_0 = 0.5$ and $\kappa_1 = \kappa_2 = 1$, it becomes the symmetric Laplace distribution. As $\left(\kappa_1, \kappa_2\right) \to \infty$, the SEP distribution approaches a uniform distribution.
+
+# Model definitions
+
+The models are now defined in JAGS notation. The code is provided to JAGS via the package *runjags*:
+
+```{r}
+#| results: asis
+citation("runjags")
+```
+
+
+## Skew Laplace model
+
+```{r}
+SKLModelCode <- "
+  model {
+    for (r in 1:4) {
+      L_chol_v_rna[r, r] ~ dt(0, 0.5, 3)T(0, )
+      for (c in 1:(r - 1)) {
+        L_chol_v_rna[r, c] ~ dnorm(0, 0.001)
+      }
+      for (c in (r + 1):4) {
+        L_chol_v_rna[r, c] <- 0
+      }
+    }
+
+    for (r in 1:4) {
+      for (c in 1:4) {
+        inv_Sigma_v_rna[r, c] <- inprod(L_chol_v_rna[r, 1:4], L_chol_v_rna[c, 1:4])
+      }
+    }
+
+    for (i in 1:N) {
+      v_rna[i, 1:4] ~ dmnorm(beta_rna[1:4], inv_Sigma_v_rna[, ])
+    }
+
+    for (i in 1:N_total) {
+      log_P1[i]  <- v_rna[id[i], 1]
+      lambda1[i] <- v_rna[id[i], 2]
+      log_P2[i]  <- v_rna[id[i], 3]
+      lambda2[i] <- v_rna[id[i], 4] + gamma_rna*cd4[i]
+
+      log(P1[i]) <- log_P1[i]
+      log(P2[i]) <- log_P2[i]
+
+      mu[i] <- log(P1[i]*exp(-lambda1[i]*time[i]) + P2[i]*exp(-lambda2[i]*time[i]))/log(10)
+
+      delta[i]     <- step(y[i] - mu[i])
+      pdf_left[i]  <- (2*p0*(1 - p0)/sigma_rna_resid)*
+                      exp( 2*(y[i] - mu[i])*(1 - p0)/sigma_rna_resid)*
+                      (1 - delta[i])
+      pdf_right[i] <- (2*p0*(1 - p0)/sigma_rna_resid)*
+                      exp(-2*p0*(y[i] - mu[i])/sigma_rna_resid)*
+                      delta[i]
+      pdf[i] <- pdf_left[i] + pdf_right[i]
+
+      cdf_left[i]  <- p0*exp(2*(y[i] - mu[i])*(1 - p0)/sigma_rna_resid)
+      cdf_right[i] <- 1 - (1 - p0)*exp(-2*p0*(y[i] - mu[i])/sigma_rna_resid)
+      cdf[i] <- cdf_left[i]*(1 - delta[i]) + cdf_right[i]*delta[i]
+
+      like[i] <- pow(pdf[i], censor[i])*pow(cdf[i], 1 - censor[i])
+      p[i] <- like[i]/C
+      ones[i] ~ dbern(p[i])
+    }
+
+    for (j in 1:4) {
+      beta_rna[j] ~ dnorm(0, 0.001)
+    }
+
+    gamma_rna ~ dnorm(0, 0.001)
+    sigma_rna_resid ~ dt(0, 0.5, 3)T(0, )
+  }
+"
+```
+
+## Skew exponential power model
+
+```{r}
+SEPModelCode <- "
+  model {
+    for (r in 1:4) {
+      L_chol_v_rna[r, r] ~ dt(0, 0.5, 3)T(0, )
+      for (c in 1:(r - 1)) {
+        L_chol_v_rna[r, c] ~ dnorm(0, 0.001)
+      }
+      for (c in (r + 1):4) {
+        L_chol_v_rna[r, c] <- 0
+      }
+    }
+
+    for (r in 1:4) {
+      for (c in 1:4) {
+        inv_Sigma_v_rna[r, c] <- inprod(L_chol_v_rna[r, 1:4], L_chol_v_rna[c, 1:4])
+      }
+    }
+
+    for (i in 1:N) {
+      v_rna[i, 1:4] ~ dmnorm(beta_rna[1:4], inv_Sigma_v_rna[, ])
+    }
+
+    K_1 <- pow(kappa_left, -1/kappa_left)/(2*exp(loggam(1 + 1/kappa_left)))
+    K_2 <- pow(kappa_right, -1/kappa_right)/(2*exp(loggam(1 + 1/kappa_right)))
+
+    for (i in 1:N_total) {
+      log_P1[i] <- v_rna[id[i], 1]
+      lambda1[i] <- v_rna[id[i], 2]
+      log_P2[i] <- v_rna[id[i], 3]
+      lambda2[i] <- v_rna[id[i], 4] + gamma_rna*cd4[i]
+
+      log(P1[i]) <- log_P1[i]
+      log(P2[i]) <- log_P2[i]
+
+      mu[i] <- log(P1[i]*exp(-lambda1[i]*time[i]) + P2[i]*exp(-lambda2[i]*time[i]))/log(10)
+
+      delta[i] <- step(y[i] - mu[i])
+      left_term[i]  <- pow((mu[i] - y[i])/(2*p0*sigma_rna_resid*K_1), kappa_left)
+      right_term[i] <- pow((y[i] - mu[i])/(2*(1 - p0)*sigma_rna_resid*K_2), kappa_right)
+
+      pdf_left[i]  <- (1/sigma_rna_resid)*exp(-(1/kappa_left)*left_term[i])*(1 - delta[i])
+      pdf_right[i] <- (1/sigma_rna_resid)*exp(-(1/kappa_right)*right_term[i])*delta[i]
+      pdf[i] <- pdf_left[i] + pdf_right[i]
+
+      a_left[i]  <- (1/kappa_left)*left_term[i]
+      a_right[i] <- (1/kappa_right)*right_term[i]
+      G_left[i]  <- pgamma(a_left[i],  1/kappa_left,  1)
+      G_right[i] <- pgamma(a_right[i], 1/kappa_right, 1)
+
+      cdf_left[i]  <- p0 + (-G_left[i]*p0)
+      cdf_right[i] <- p0 + (1 - p0)*G_right[i]
+      cdf[i] <- cdf_left[i]*(1 - delta[i]) + cdf_right[i]*delta[i]
+
+      like[i] <- pow(pdf[i], censor[i])*pow(cdf[i], 1 - censor[i])
+      p[i] <- like[i]/C
+      ones[i] ~ dbern(p[i])
+    }
+
+    for (j in 1:4) {
+      beta_rna[j] ~ dnorm(0, 0.001)
+    }
+
+    gamma_rna ~ dnorm(0, 0.001)
+    sigma_rna_resid ~ dt(0, 0.5, 3)T(0, )
+    kappa_left      ~ dt(0, 0.5, 3)T(0, )
+    kappa_right     ~ dt(0, 0.5, 3)T(0, )
+  }
+"
+```
+
+**Note:** Here $v$ is centered on $\beta$, which differs from the paper where $v$ is added to $\beta$. 
+
+## Primary parameters
+
+The primary parameters of the models are stored here in a structure for later use. Both models have a single nuisance parameter.
+
+```{r}
+PrimPar <- list(
+  SKL = c("beta_rna", "gamma_rna", "sigma_rna_resid", "L_chol_v_rna"),
+  SEP = c("beta_rna", "gamma_rna", "sigma_rna_resid", "L_chol_v_rna",
+          "kappa_left", "kappa_right")
+)
+NuiP <- c("v_rna")
+```
+
+## Globals
+
+We define some global variables used throughout.
+
+The model names are defined:
+
+```{r}
+model_names <- c("SKL", "SEP")
+```
+
+Globally define the required fit quantiles:
+
+```{r}
+quantiles <- c(0.1, 0.25, 0.50, 0.75, 0.9)
+quantile_names <- paste0("Quantile", sprintf("%02d", quantiles*100))
+```
+
+The number of cores for optimal simulations-per-time given fixed computing resources is selected:
+
+```{r}
+NCores <- (parallel::detectCores(logical = FALSE) * 0.8) |> ceiling()
+```
+
+For prediction a scale is set on the explanatory variables.
+
+```{r}
+times <- seq(0, 196, 1)
+```
+
+# Model running
+
+Here the models are initialised and run for each quantile of interest, and the results saved into *rds* files. Should this code be run again then the results will be retrieved from the existing files and not refitted. To force refitting simply delete or move the existing *rds* files.
+
+The model fits are stored in named lists for processing.
+
+First we define a generic function for running a model and storing or retrieving the results. The inputs are the target quantile, the model code, and the appropriate simulation function.
+
+```{r}
+run_quantile <- function(p0, model, JAGS_simulate, StartingVal) {
+  p0name <- sprintf("%02d", p0*100)
+  OutPath <- paste0("ACTG315_", model, "_JAGS_q", p0name, ".rds")
+  if (file.exists(OutPath)) {
+    simulation_results <- readRDS(OutPath)
+  } else {
+    cat("Saved model file not found. Running JAGS model instead.\n")
+    LRawInit <- diag(c(1.5, 15, 0.8, 25))
+    LRawInit[upper.tri(LRawInit)] <- NA
+    Inits <- replicate(NCores, list(
+      v_rna = matrix(rep(StartingVal, Data$N), nrow = Data$N, byrow = TRUE),
+      beta_rna = StartingVal,
+      gamma_rna = 0,
+      sigma_rna_resid = 5,
+      kappa_left = 2,
+      kappa_right = 2,
+      L_chol_v_rna = LRawInit,
+      .RNG.name = "base::Mersenne-Twister",
+      .RNG.seed = sample.int(1e5, 1)
+    ), simplify = FALSE)
+    simulation_results <- JAGS_simulate(p0, Inits)
+    saveRDS(simulation_results, OutPath)
+  }
+  simulation_results
+}
+```
+
+We also define some helper functions that are the same for all models.
+
+The following functions are related to the bridge sampling procedure:
+
+```{r}
+citation("bridgesampling")
+```
+
+
+```{r}
+safe_bridge <- function(expr) {
+  tryCatch(expr, error = function(e) {
+    message("Bridge sampling failed: ", e$message)
+    NA_real_
+  })
+}
+
+build_lb <- function(nms, pos) {
+  lb <- rep(-Inf, length(nms))
+  names(lb) <- nms
+  lb[intersect(pos, nms)] <- 0
+  lb
+}
+
+make_ub <- function(lb) {
+  rep(Inf, length(lb)) |> setNames(names(lb))
+}
+```
+
+While this function drops the nuisance parameters and makes a summary:
+
+```{r}
+make_summary <- function(mcmc_list) {
+  mat <- as.matrix(mcmc_list)
+# Calculate R statistic
+  psrf <- tryCatch(
+    coda::gelman.diag(mcmc_list, autoburnin = FALSE, multivariate = FALSE)$psrf,
+    error = function(e) {
+      matrix(NA_real_,
+             nrow = ncol(mat), ncol = 2,
+             dimnames = list(colnames(mat), c("psrf", "upper"))
+      )
+    }
+  )
+# Return results
+  data.frame(
+    Parameter = colnames(mat),
+    Median = apply(mat, 2, median),
+    Lower95 = apply(mat, 2, quantile, 0.025),
+    Upper95 = apply(mat, 2, quantile, 0.975),
+    PSRF = psrf[, 1],
+    PSRF_Upper = psrf[, 2],
+    row.names = NULL,
+    check.names = FALSE
+  )
+}
+```
+
+Another global function is for the half-t prior:
+
+```{r}
+LogHalfT <- function(x, mu, scale, df) {
+  lt <- dt((x - mu)/scale, df, log = TRUE) - log(scale)
+  lt - log(1 - pt((0 - mu)/scale, df))
+}
+```
+
+Then we define model running functions for each model, starting with functions for the posterior.
+
+## Skew Laplace model
+
+```{r}
+dskl <- function(x, mu, sigma, p0) {
+  (2*p0*(1 - p0)/sigma)*exp(-2*(x - mu)/sigma*(p0 - as.numeric(x <= mu)))
+}
+
+pskl <- function(x, mu, sigma, p0) {
+  delta <- as.numeric(x > mu)
+  cdf_left <- p0*exp((2*(x - mu)*(1 - p0))/sigma)*(1 - delta)
+  cdf_right <- (1 - (1 - p0)*exp((-2*p0*(x - mu))/sigma))*delta
+  cdf_left + cdf_right
+}
+
+SKLLogPost <- function(samples.row, data) {
+  vnames <- names(samples.row)
+  pars <- unlist(samples.row)
+  beta_rna <- pars[vnames |> startsWith("beta_rna")]
+  gamma_rna <- pars["gamma_rna"]
+  sigma_rna_res <- pars["sigma_rna_resid"]
+  v_rna_mat <- pars[vnames |> startsWith("v_rna")] |> matrix(data$N)
+  L <- pars[vnames |> startsWith("L_chol_v_rna")] |> matrix(4)
+  inv_Sigma <- L%*%t(L)
+  log_det_prec <- 2*sum(log(diag(L)))
+  log_like <- seq_len(data$N_total) |> sapply(\(idx) {
+    id <- data$id[idx]
+    P1 <- exp(v_rna_mat[id, 1])
+    lambda1 <- v_rna_mat[id, 2]
+    P2 <- exp(v_rna_mat[id, 3])
+    lambda2 <- v_rna_mat[id, 4] + gamma_rna*data$cd4[idx]
+    mu <- log10(P1*exp(-lambda1*data$time[idx]) + P2*exp(-lambda2*data$time[idx]))
+    pdf_i <- dskl(data$y[idx], mu, sigma_rna_res, data$p0)
+    cdf_i <- pskl(data$y[idx], mu, sigma_rna_res, data$p0)
+    data$censor[idx]*log(pdf_i) + (1 - data$censor[idx])*log(cdf_i)
+  }) |> sum()
+  half_t_scale <- sqrt(1/0.5)
+  log_prior <- LogHalfT(sigma_rna_res, 0, half_t_scale, 3)
+  log_prior <- log_prior + dnorm(beta_rna, 0, 1/sqrt(0.001), log = TRUE) |> sum()
+  log_prior <- log_prior + dnorm(gamma_rna, 0, 1/sqrt(0.001), log = TRUE)
+  log_prior <- log_prior + LogHalfT(L[1, 1], 0, half_t_scale, 3)
+  for (r in 2:4) {
+    log_prior <- log_prior + LogHalfT(L[r, r], 0, half_t_scale, 3)
+    for (c in 1:(r - 1)) {
+      log_prior <- log_prior + dnorm(L[r, c], 0, 1/sqrt(0.001), log = TRUE)
+    }
+  }
+  dim_v <- 4
+  log_prior <- log_prior + (seq_len(data$N) |> sapply(\(i) {
+    diff <- v_rna_mat[i, ] - beta_rna
+    quad <- diff%*%inv_Sigma%*%diff
+    (-0.5*dim_v*log(2*pi) + 0.5*log_det_prec - 0.5*quad[1, 1])
+  }) |> sum())
+  log_like + log_prior
+}
+
+RunSKLJAGS <- function(p0, Inits, burn = 2e4, thin = 35, draws = 3e3) {
+# Run simulations
+  ModelSample <- runjags::run.jags(
+    model = SKLModelCode,
+    data = c(p0 = p0, Data),
+    inits = Inits,
+    monitor = c(PrimPar$SKL, NuiP),
+    n.chains = NCores, burnin = burn, thin = thin, sample = draws,
+    summarise = FALSE, method = "parallel",
+    modules = "glm", factories = "bugs::MNormal sampler off"
+  )
+# Prepare summary
+  MCMCSamples <- coda::as.mcmc.list(ModelSample)
+  Summary <- make_summary(MCMCSamples)
+# Prepare functions for bridge sampling
+  pos <- c("sigma_rna_resid", sprintf("L_chol_v_rna[%d,%d]", 1:4, 1:4))
+  lb <- build_lb(colnames(as.matrix(MCMCSamples)), pos)
+  ub <- make_ub(lb)
+
+# Perform bridge sampling
+  logml <- safe_bridge(
+    bridgesampling::bridge_sampler(
+      samples = as.matrix(MCMCSamples),
+      data = c(p0 = p0, Data),
+      log_posterior = SKLLogPost,
+      lb = lb, ub = ub,
+      method = "warp3", maxiter = 50000,
+      packages = c("stats", "bridgesampling"),
+      varlist = c("Data", "SKLLogPost", "dskl", "pskl", "LogHalfT"),
+      cores = NCores
+    )$logml
+  )
+# Return results
+  list(
+    BridgeLML = logml,
+    MCMCSamples = MCMCSamples,
+    Posterior = Summary
+  )
+}
+```
+
+## Skew exponential power model
+
+```{r}
+KEP <- function(p) {1/(2*p^(1/p)*gamma(1 + 1/p))}
+
+dsep <- function(x, mu, sigma, kappa1, kappa2, p0) {
+  lt_mu <- x <= mu
+  z <- abs(x - mu)
+  scale <- ifelse(lt_mu, 2*p0*sigma*KEP(kappa1), 2*(1 - p0)*sigma*KEP(kappa2))
+  shape <- ifelse(lt_mu, kappa1, kappa2)
+  (1/sigma)*exp(-(z/scale)^shape/shape)
+}
+
+psep <- function(x, mu, sigma, kappa1, kappa2, p0) {
+  lt_mu <- x <= mu
+  z <- abs(x - mu)
+  scale <- ifelse(lt_mu, 2*p0*sigma*KEP(kappa1), 2*(1 - p0)*sigma*KEP(kappa2))
+  shape <- ifelse(lt_mu, kappa1, kappa2)
+  weight <- ifelse(lt_mu, p0, 1 - p0)
+  gamma_arg <- (1/shape)*(z/scale)^shape
+  ifelse(lt_mu,
+    p0*(1 - pgamma(gamma_arg, shape = 1/kappa1)),
+    p0 + (1 - p0)*pgamma(gamma_arg, shape = 1/kappa2)
+  )
+}
+
+SEPLogPost <- function(samples.row, data) {
+  vnames <- names(samples.row)
+  pars <- unlist(samples.row)
+  beta_rna <- pars[vnames |> startsWith("beta_rna")]
+  gamma_rna <- pars["gamma_rna"]
+  sigma_rna_res <- pars["sigma_rna_resid"]
+  v_rna_mat <- pars[vnames |> startsWith("v_rna")] |> matrix(data$N)
+  L <- pars[vnames |> startsWith("L_chol_v_rna")] |> matrix(4)
+  kappa_left <- pars["kappa_left"]
+  kappa_right <- pars["kappa_right"]
+  inv_Sigma <- L%*%t(L)
+  log_det_prec <- 2*sum(log(diag(L)))
+# log likelihood
+  log_like <- seq_len(data$N_total) |> sapply(\(idx) {
+    id <- data$id[idx]
+    P1 <- exp(v_rna_mat[id, 1])
+    lambda1 <- v_rna_mat[id, 2]
+    P2 <- exp(v_rna_mat[id, 3])
+    lambda2 <- v_rna_mat[id, 4] + gamma_rna*data$cd4[idx]
+    mu <- log10(P1*exp(-lambda1*data$time[idx]) + P2*exp(-lambda2*data$time[idx]))
+    pdf_i <- dsep(data$y[idx], mu, sigma_rna_res, kappa_left, kappa_right, data$p0)
+    cdf_i <- psep(data$y[idx], mu, sigma_rna_res, kappa_left, kappa_right, data$p0)
+    data$censor[idx]*log(pdf_i) + (1 - data$censor[idx])*log(cdf_i)
+  }) |> sum()
+# log prior
+  half_t_scale <- sqrt(1/0.5)
+  log_prior <- LogHalfT(sigma_rna_res, 0, half_t_scale, 3)
+  log_prior <- log_prior + LogHalfT(kappa_left, 0, half_t_scale, 3)
+  log_prior <- log_prior + LogHalfT(kappa_right, 0, half_t_scale, 3)
+  log_prior <- log_prior + dnorm(beta_rna, 0, 1/sqrt(0.001), log = TRUE) |> sum()
+  log_prior <- log_prior + dnorm(gamma_rna, 0, 1/sqrt(0.001), log = TRUE)
+  log_prior <- log_prior + LogHalfT(L[1, 1], 0, half_t_scale, 3)
+  for (r in 2:4) {
+    log_prior <- log_prior + LogHalfT(L[r, r], 0, half_t_scale, 3)
+    for (c in 1:(r - 1)) {
+      log_prior <- log_prior + dnorm(L[r, c], 0, 1/sqrt(0.001), log = TRUE)
+    }
+  }
+  dim_v <- 4
+  log_prior <- log_prior + (seq_len(data$N) |> sapply(\(i) {
+    diff <- v_rna_mat[i, ] - beta_rna
+    quad <- diff%*%inv_Sigma%*%diff
+    (-0.5*dim_v*log(2*pi) + 0.5*log_det_prec - 0.5*quad[1, 1])
+  }) |> sum())
+# log posterior
+  log_like + log_prior
+}
+
+RunSEPJAGS <- function(p0, Inits, burn = 2e4, thin = 35, draws = 3e3) {
+# Run simulations
+  ModelSample <- runjags::run.jags(
+    model = SEPModelCode,
+    data = c(p0 = p0, Data),
+    inits = Inits,
+    monitor = c(PrimPar$SEP, NuiP),
+    n.chains = NCores, burnin = burn, thin = thin, sample = draws,
+    summarise = FALSE, method = "parallel",
+    modules = "glm", factories = "bugs::MNormal sampler off"
+  )
+# Prepare summary
+  MCMCSamples <- coda::as.mcmc.list(ModelSample)
+  Summary <- make_summary(MCMCSamples)
+# Prepare functions for bridge sampling
+  pos <- c("sigma_rna_resid", sprintf("L_chol_v_rna[%d,%d]", 1:4, 1:4))
+  lb <- build_lb(colnames(as.matrix(MCMCSamples)), pos)
+  ub <- make_ub(lb)
+
+# Perform bridge sampling
+  logml <- safe_bridge(
+    bridgesampling::bridge_sampler(
+      samples = as.matrix(MCMCSamples),
+      data = c(p0 = p0, Data),
+      log_posterior = SEPLogPost,
+      lb = lb, ub = ub,
+      method = "normal", maxiter = 50000,
+      packages = c("stats", "bridgesampling"),
+      varlist = c("Data", "SEPLogPost", "dsep", "psep", "KEP", "LogHalfT"),
+      cores = NCores
+    )$logml
+  )
+# Return results
+  list(
+    BridgeLML = logml,
+    MCMCSamples = MCMCSamples,
+    Posterior = Summary
+  )
+}
+```
+
+## Run all models or retrieve model runs
+
+The models are placed in a nested list structure for systematic analysis later.
+
+```{r}
+n_quantiles <- length(quantiles)
+start_vals <- list(
+  c(9, 0.45, 4.5, 0.1),
+  c(12.5, 0.35, 6.5, 0.05),
+  c(12.5, 0.35, 6.5, 0.05),
+  c(13.5, 0.35, 7.5, 0.05),
+  c(14.5, 0.35, 9.5, 0.05)
+)
+model_run_functions <- list(RunSKLJAGS, RunSEPJAGS)
+if (!file.exists("ACTG315_models_all_runs.rds")) {
+  runs <- seq_along(model_names) |> lapply(\(m) {
+    seq_len(n_quantiles) |> lapply(\(q_id) {
+      run_quantile(p0 = quantiles[q_id], model = model_names[m], 
+                   JAGS_simulate = model_run_functions[[m]], 
+                   StartingVal = start_vals[[q_id]])
+    }) |>
+    setNames(quantile_names)
+  }) |> setNames(model_names)
+  runs |> saveRDS("ACTG315_models_all_runs.rds")
+} else {
+  runs <- readRDS("ACTG315_models_all_runs.rds")
+}
+```
+
+# Model fit results, summaries, and checks
+
+Functions for working with the models and model outputs are defined, along with functions for displaying the results. This is followed by various typical plots and tables for illustration.
+
+## Generics
+
+```{r}
+CalcMu <- function(b1, b2, b3, b4, g, time, cd4_val) {
+  log10(exp(b1 - b2*time) + exp(b3 - (b4 + g*cd4_val)*time))
+}
+
+# Calculate shortest interval from simulations given probability
+HPD_interval <- function(postsims, width=0.95) {
+  sort(postsims) -> sorted.postsims
+  round(length(postsims)*width) -> gap
+  which.min(diff(sorted.postsims, gap)) -> pos
+  sorted.postsims[c(pos, pos + gap)] }
+
+# Obtain expected values for the core model (common to all the distributions in this paper)
+# Combines fixed effects and observed random effects
+calc_mu_matrix <- function(post_sims) {
+  N <- Data$N_total
+  K <- nrow(post_sims)
+  var_names <- colnames(post_sims)
+  beta_mat <- post_sims[, var_names |> startsWith("beta[")]
+  log_P1_matrix <- post_sims[, var_names |> str_detect("^b\\[\\d+?,1\\]$")][,Data$id] + 
+    beta_mat[,1]
+  lambda1_matrix <- post_sims[, var_names |> str_detect("^b\\[\\d+?,2\\]$")][,Data$id] + 
+    beta_mat[,2]
+  log_P2_matrix <- post_sims[, var_names |> str_detect("^b\\[\\d+?,3\\]$")][,Data$id] + 
+    beta_mat[,3]
+  lambda2_matrix <- post_sims[, var_names |> str_detect("^b\\[\\d+?,4\\]$")][,Data$id] + 
+    beta_mat[,4] + beta_mat[,5] %*% t(Data$cd4)
+  time_matrix <- matrix(Data$time, nrow = K, ncol = N, byrow = TRUE)
+  log10(exp(log_P1_matrix-lambda1_matrix*time_matrix) + 
+          exp(log_P2_matrix-lambda2_matrix*time_matrix))
+}
+
+# Expected values given posterior estimates instead of full distributions
+calc_mu_hat_vec <- function(post_sims) {
+  var_names <- colnames(post_sims)
+  beta_means <- post_sims[, var_names |> startsWith("beta[")] |> colMeans()
+  log_P1 <- colMeans(post_sims[, var_names |> 
+    str_detect("^b\\[\\d+?,1\\]$")][,Data$id]) + beta_means[1]
+  lambda1 <- colMeans(post_sims[, var_names |> 
+    str_detect("^b\\[\\d+?,2\\]$")][,Data$id]) + beta_means[2]
+  log_P2 <- colMeans(post_sims[, var_names |> 
+    str_detect("^b\\[\\d+?,3\\]$")][,Data$id]) + beta_means[3]
+  lambda2 <- colMeans(post_sims[, var_names |> 
+    str_detect("^b\\[\\d+?,4\\]$")][,Data$id]) + beta_means[4] + beta_means[5] * Data$cd4
+  mu <- log10(exp(log_P1-lambda1*Data$time) + exp(log_P2-lambda2*Data$time))
+}
+
+# Expected values without random effects
+QuanFits <- function(post_sims) {
+  beta_mat <- post_sims[, colnames(post_sims) |> startsWith("beta[")]
+  seq_along(times) |> lapply(\(i) {
+    lambda2 <- beta_mat[, 4] + beta_mat[, 5]*cd4_curve[i]
+    mu <- log10(exp(beta_mat[, 1] - beta_mat[, 2]*times[i]) + 
+                  exp(beta_mat[, 3] - lambda2*times[i]))
+    int <- mu |> HPD_interval()
+    data.frame(time = times[i], mean_fit = median(mu, na.rm = TRUE), 
+                lower_95 = int[1], upper_95 = int[2])
+  }) |> do.call(rbind, args = _)
+}
+```
+
+## Random number generation
+
+For each individual model functions are needed for random generation and prediction.
+
+```{r}
+# Skew Laplace model
+rskl <- function(n, mu, sigma, p0) {
+  U <- runif(n)
+  ifelse(U < p0,
+    mu + (sigma/(2*(1 - p0)))*log(U/p0),
+    mu - (sigma/(2*p0))*log((1 - U)/(1 - p0))
+  )
+}
+
+# Skew exponential power model
+rsep <- function(n, mu, sigma, kappa1, kappa2, p0) {
+  U <- runif(n)
+  W1 <- rgamma(n, shape = 1/kappa1)
+  W2 <- rgamma(n, shape = 1/kappa2)
+  term1 <- (p0*W1^(1/kappa1)*(sign(U - p0) - 1))/(2*gamma(1 + 1/kappa1))
+  term2 <- ((1 - p0)*W2^(1/kappa2)*(sign(U - p0) + 1))/(2*gamma(1 + 1/kappa2))
+  Y <- term1 + term2
+  mu + sigma*Y
+}
+
+# Combined into list
+rfunc = list(SKL = function(n, mu, sigma, kappa1, kappa2, p0) rskl(n, mu, sigma, p0), SEP = rsep)
+```
+
+## Model fit illustration and comparison
+
+The models are illustrated comparatively, per quantile. 
+The scales are fixed to allow comparison across plots.
+
+```{r}
+fit_bands_typical_subject <- function(mcmc_mat, times, cd4_intercept = 2.25, cd4_slope = 0.001,
+                       cd4_vec = NULL, prob = 0.95) {
+  if (!is.null(cd4_vec)) {
+    stopifnot(length(cd4_vec) == length(times))
+    cd4_ref <- cd4_vec
+  } else {
+    cd4_ref <- cd4_intercept + cd4_slope*times
+  }
+  one_mu <- function(t, cd4_t) {
+    CalcMu(
+      b1 = mcmc_mat[, "beta_rna[1]"],
+      b2 = mcmc_mat[, "beta_rna[2]"],
+      b3 = mcmc_mat[, "beta_rna[3]"],
+      b4 = mcmc_mat[, "beta_rna[4]"],
+      g = mcmc_mat[, "gamma_rna"],
+      time = t,
+      cd4_val = cd4_t
+    )
+  }
+  mu_mat <- seq_along(times) |> vapply(\(k) {
+              one_mu(times[k], cd4_ref[k])
+            }, numeric(nrow(mcmc_mat)))
+  half_alpha <- (1 - prob)/2
+  data.frame(
+    time = times,
+    mu_median = apply(mu_mat, 2, median),
+    mu_lower = apply(mu_mat, 2, quantile, half_alpha),
+    mu_upper = apply(mu_mat, 2, quantile, 1 - half_alpha)
+  )
+}
+draw_model_fit_plot <- function(p0) {
+  band_plot_data <- seq_along(model_names) |> lapply(\(mdl) {
+    sims <- runs[[mdl]][[match(p0, quantiles)]]$MCMCSamples |> 
+      do.call(rbind, args = _) |> 
+      fit_bands_typical_subject(times, median(Data$cd4))
+    data.frame(Model = model_names[mdl], sims)
+  }) |> do.call(rbind, args = _)
+  band_plot_data |> ggplot(aes(x = time, colour = Model, fill = Model, linetype = Model)) +
+    geom_ribbon(aes(ymin = mu_lower, ymax = mu_upper), alpha = 0.20, linewidth = 0.6) +
+    geom_line(aes(y = mu_median), linewidth = 1) +
+    labs(x = "Day", y = expression(log[10] ~ RNA ~ Copies/mL)) +
+    theme(legend.position = "bottom") + 
+    ylim(c(0, 6))
+}
+```
+
+```{r}
+#| results: asis
+
+theme_set(theme_bw() + theme(palette.colour.discrete = viridisLite::turbo(5)[c(2,4)]))
+for (p0 in quantiles) {
+  cat("\n\n### Model fit of quantile", p0, "\n\n")
+  p0 |> draw_model_fit_plot() |> print()
+}
+```
+
+
+## Residual analysis
+
+In this section a residual analysis is performed on the uncensored observations. The presence of censoring can distort the curves, so it is best viewed as a relative analysis - comparing the fit of the models in terms of how close the residuals are to what would be expected under the models.
+
+The principles are well explained by the authors of the *DHARMa* package, with the R package citation information provided here:
+
+```{r}
+citation("DHARMa")
+```
+
+```{r}
+make_QQ_data <- function(sims, p0, dist_num) {
+  post_mat <- do.call(rbind, sims)
+  nIter <- nrow(post_mat)
+  vnames <- colnames(post_mat)
+  nSubj <- max(Data$id)
+  nObs <- length(Data$id)
+  b <- post_mat[, which(vnames |> startsWith("beta"))]
+  L_chol <- post_mat[, which(vnames |> startsWith("L_chol"))]
+  v <- seq_len(nIter) |> sapply(\(i) {
+    Lmat <- L_chol[i,] |> matrix(4)
+    vsim <- MASS::mvrnorm(nSubj, b[i,], solve(Lmat %*% t(Lmat)))
+    vsim[Data$id, ]
+  }) |> array(c(nObs, 4, nIter))
+  lambda2 <- t(v[,4,]) + post_mat[, "gamma_rna"] %*% t(Data$cd4)
+  muMat <- log10(exp(t(v[,1,]) - t(v[,2,]*Data$time)) + 
+                   exp(t(v[,3,]) - t(t(lambda2)*Data$time)))
+  sigma <- post_mat[, "sigma_rna_resid"]
+  mu_unc <- muMat[, UncensoredIDX]
+  n_UncensoredIDX <- length(UncensoredIDX)
+  if (dist_num == 2) {
+      kappa1 <- post_mat[, "kappa_left"]
+      kappa2 <- post_mat[, "kappa_right"]
+  } else { kappa1 <- kappa2 <- NA_real_ }
+  simMatrix <- rfunc[[dist_num]](
+        n = n_UncensoredIDX*nIter,
+        mu = as.vector(mu_unc),
+        sigma = rep(sigma, each = n_UncensoredIDX),
+        kappa1 = rep(kappa1, each = n_UncensoredIDX),
+        kappa2 = rep(kappa2, each = n_UncensoredIDX),
+        p0 = p0
+      ) |> matrix(nIter, n_UncensoredIDX) |> t()
+  dharma_res <- rowMeans(simMatrix < ObsUncensored)
+  data.frame(
+    Expected = seq_len(n_UncensoredIDX)/(n_UncensoredIDX + 1),
+    Observed = sort(dharma_res),
+    Model = model_names[dist_num]
+  )
+}
+
+draw_residual_plot <- function(p0) {
+  qq_df <- seq_along(model_names) |> lapply(\(mdl) {
+    runs[[mdl]][[match(p0, quantiles)]]$MCMCSamples |>
+      make_QQ_data(p0, mdl)
+  }) |> do.call(rbind, args = _)
+  qq_df |> ggplot(aes(Expected, Observed, colour = Model, linetype = Model)) +
+    geom_abline(intercept = 0, slope = 1, colour = "black") +
+    geom_line(linewidth = 0.9) +
+    labs(x = "Expected residual", y = "Observed residual") +
+    theme(legend.position = "bottom") + 
+    xlim(c(0,1)) + ylim(c(0,1))
+}
+```
+
+```{r}
+#| results: asis
+for (p0 in quantiles) {
+  cat("\n\n### Residual plot of quantile", p0, "\n\n")
+  p0 |> draw_residual_plot() |> print()
+}
+```
+
+## Posterior parameter summary
+
+It is standard practice to consider the estimates and intervals of the primary model parameters.
+
+```{r}
+extract_summary <- function(q_num, dist_num) {
+  data.frame(
+    Model = model_names[dist_num],
+    Quan = quantiles[q_num],
+    runs[[dist_num]][[q_num]]$Posterior,
+    row.names = NULL
+  )
+}
+param_to_LateX <- function(paramName) {
+  lookup <- c(
+    "beta_rna[1]" = "$\\beta_{1}$",
+    "beta_rna[2]" = "$\\beta_{2}$",
+    "beta_rna[3]" = "$\\beta_{3}$",
+    "beta_rna[4]" = "$\\beta_{4}$",
+    "gamma_rna" = "$\\gamma$",
+    "sigma_rna_resid" = "$\\sigma$",
+    "kappa_left" = "$\\kappa_{1}$",
+    "kappa_right" = "$\\kappa_{2}$"
+  )
+  p_l <- lookup[match(paramName, names(lookup))] |> unname()
+  p_l[is.na(p_l)] <- paramName[is.na(p_l)]
+  sub(
+    "^L_chol_v_[a-z]+\\[([0-9]+),([0-9]+)\\]$",
+    "$L_{v,\\1\\2}$",
+    p_l
+  )
+}
+
+all_summaries <- seq_along(model_names) |> lapply(\(mdl) {
+  seq_along(quantiles) |> lapply(\(q_num) {
+    extract_summary(q_num, mdl)
+  }) |> do.call(rbind, args = _)
+}) |> do.call(rbind, args = _)
+all_summaries |> 
+  filter(!is.nan(PSRF) & (!startsWith(Parameter, "v_rna"))) |> 
+  mutate(
+    CI = paste0("[", Lower95 |> round(3), "; ", Upper95 |> round(3), "]"),
+    Parameter = Parameter |> param_to_LateX(),
+    R = PSRF
+  ) |> 
+  select(-c(Lower95, Upper95, PSRF_Upper, PSRF)) |> 
+  pivot_wider(names_from = Model, values_from = c(Median, CI, R),
+              names_vary = "slowest") |> 
+  kable(digits = 3)
+```
+
+## Model coefficients
+
+```{r}
+beta_plot_data <- all_summaries |>
+  filter(grepl("beta_rna\\[[0-9]+\\]|gamma_rna", Parameter)) |>
+  mutate(
+    plot_par_name = case_when(
+      Parameter == "gamma_rna" ~ "italic(gamma)",
+      TRUE ~ sub(
+        pattern = "beta_rna\\[([0-9]+)\\]",
+        replacement = "italic(beta)[\\1]",
+        x = Parameter
+      )
+    ),
+    Quantile = factor(Quan, levels = quantiles)
+  )
+
+ref_line_data <- beta_plot_data %>%
+  group_by(plot_par_name) %>%
+  summarize(
+    y_min = min(Lower95, na.rm = TRUE),
+    y_max = max(Upper95, na.rm = TRUE),
+    .groups = "drop"
+  ) %>%
+  mutate(ZeroVal = ifelse(y_min < 0 & y_max > 0, 0, NA_real_))
+
+beta_plot_data |> ggplot(aes(
+    x = Quantile,
+    y = Median,
+    colour = Model,
+    linetype = Model
+  )) +
+  geom_pointrange(
+    aes(ymin = Lower95, ymax = Upper95),
+    size = 0.5,
+    linewidth = 0.5,
+    position = position_dodge(width = 0.6)
+  ) +
+  facet_wrap(~plot_par_name, scales = "free_y", labeller = label_parsed) +
+  labs(y = "Estimate") +
+  theme(legend.position = "bottom") +
+  geom_hline(
+    mapping = aes(yintercept = ZeroVal),
+    data = ref_line_data,
+    colour = "gray30",
+    linetype = "dashed",
+    na.rm = TRUE
+  )
+```
+
+
+## Bridge sampling analysis
+
+```{r}
+all_bridge <- seq_along(model_names) |> lapply(\(mdl) {
+  seq_along(quantiles) |> lapply(\(q_num) {
+    data.frame(
+      Model = model_names[mdl],
+      Quantile = quantile_names[q_num],
+      BridgeLML = runs[[mdl]][[q_num]]$BridgeLML
+    )
+  }) |> do.call(rbind, args = _)
+}) |> do.call(rbind, args = _)
+
+all_bridge |> arrange(Quantile) |> kable(digits = 2)
+```
+
+## Visual comparison of quantile fits
+
+Here the quantile fits are illustrated as a group without uncertainty, and then superimposed on the raw data. This allows for a comparison of the curves to each other, as well as a basic check of reasonableness of the results.
+
+The curves are drawn for typical CD4 patterns, but the patterns can be changed for further insights as needed. The horizontal line indicates the censoring point.
+
+```{r}
+# Extract most typical CD4 pattern
+CD4_coefs <- lme4::lmer(CD4 ~ Day + (1 | Patid), data = actg315) |> summary() |> coef()
+# Extract estimated curves
+fit_plot_data <- seq_along(model_names) |> lapply(\(mdl) {
+  seq_along(quantiles) |> lapply(\(q_num) {
+    fit <- runs[[mdl]][[q_num]]$MCMCSamples |> 
+      do.call(rbind, args = _) |> 
+      fit_bands_typical_subject(times, CD4_coefs[1,1], CD4_coefs[2,1])
+    data.frame(Model = model_names[mdl], Quantile = quantiles[q_num], fit)
+    }) |> do.call(rbind, args = _)
+  }) |> do.call(rbind, args = _) |>
+  mutate(Quantile = factor(Quantile), Value = mu_median, Day = time)
+
+# Draw curves alone
+fit_plot_data |> ggplot(aes(x = time, colour = Model, linetype = Quantile)) +
+  geom_line(aes(y = mu_median), linewidth = 1) +
+  labs(x = "Day", y = expression(log[10] ~ RNA ~ Copies/mL)) +
+  theme(legend.position = "bottom")
+
+# Draw curves over data
+actg315_long_filtered |> ggplot(aes(x = Day, y = Value)) +
+  geom_line(aes(colour = PatientID), linewidth = 0.2, alpha = 0.3) +
+  scale_colour_viridis_d(option = "F") +
+  labs(x = "Day", y = expression(log[10] ~ RNA ~ Copies/mL)) +
+  guides(colour = "none") +
+  geom_hline(yintercept = 2, colour = "purple", linetype = 2) + 
+  geom_line(aes(linetype = Quantile), data = fit_plot_data, 
+            linewidth = 1, alpha = 1, colour = "#013002") +
+  facet_wrap(~Model) +
+  theme(legend.position = "bottom")
+```
+
+
+## Single subject exploration
+
+Here we consider a single subject and illustrate their fit with uncertainty. This could easily be transformed into a web app on a company portal to allow a practitioner to interact with the model fit in future cases.
+
+First code is created to illustrate a generic subject.
+
+```{r}
+plot_subject <- function(sbjid, mdl = 1, q_num = 1) {
+  # The subject data is isolated from the data set
+  sbj_data <- actg315 |> filter(Patid %in% sbjid) |> select(-c(Obs.No, Patid, PatientID))
+  # The relevant model simulations are extracted
+  sims <- runs[[mdl]][[q_num]]$MCMCSamples |> do.call(rbind, args = _)
+  nsims <- nrow(sims)
+  # The CD4 counts are linearly interpolated, and extrapolated as constant
+  sbj_CD4 <- approx(x = c(sbj_data$Day, max(times)), 
+                    y = c(sbj_data$CD4, sbj_data$CD4 |> tail(1)), 
+                    xout = times)$y
+  # The distributions over time for the subject are calculated
+  sbj_dists <- seq_len(nsims) |> sapply(\(i) {
+    d <- sims[i,]
+    mu <- CalcMu(d[paste0("v_rna[", sbjid, ",1]")], d[paste0("v_rna[", sbjid, ",2]")], 
+                 d[paste0("v_rna[", sbjid, ",3]")], d[paste0("v_rna[", sbjid, ",4]")], 
+                 d["gamma_rna"], times, sbj_CD4)
+    rfunc[[mdl]](length(times), mu, d["sigma_rna_resid"], 
+                 d["kappa_left"], d["kappa_right"], quantiles[q_num])
+  })
+  # Calculate estimates and intervals from distributions
+  get_stats <- function(sims) {
+    int <- HPD_interval(sims)
+    c(Pred = median(sims), Lower = int[1], Upper = int[2])
+  }
+  sbj_stats <- sbj_dists |> apply(1, get_stats) |> t()
+  sbj_df <- data.frame(Day = times, sbj_stats)
+  # Draw plot
+  sbj_df |> ggplot(aes(x = Day)) + 
+  geom_ribbon(aes(ymin = Lower, ymax = Upper), colour = "lightblue", alpha = 0.1) + 
+  geom_line(aes(y = Pred), linewidth = 1, colour = "blue") + 
+  geom_point(aes(y = log10.RNA.), data = sbj_data, colour = "red") + 
+  labs(y = "HIV RNA Count on log scale")
+}
+```
+
+```{r}
+sbjid <- 8
+```
+
+Then the code is narrowed to a specific chosen subject, in this case Subject `r sbjid`, according to the SEP model at the median.
+
+```{r}
+sbjid |> plot_subject(mdl = 2, q_num = 3)
+```
+
+Or a different subject at a different quantile from the previous model:
+
+```{r}
+plot_subject(12, mdl = 1, q_num = 2)
+```
+
+# References
+
