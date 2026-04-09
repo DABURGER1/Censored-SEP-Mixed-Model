@@ -15,7 +15,7 @@ library(mvtnorm)
 
 NCores <- 4
 set.seed(12345)
-setwd("C:/Users/a239866/OneDrive - Syneos Health/Divan @ Syneos Health - Linked Files/Research/Survival Quantile Regression")
+setwd("C:/Users/divan.burger/OneDrive - Cytel/Research/Survival Quantile Regression")
 
 KEP <- function(p) {
   kep <- 1/(2*p^(1/p)*gamma(1 + 1/p))
@@ -475,7 +475,14 @@ SKLModelRanNuiP <- c("v_rna")
   sprintf("Manuscript/Output/QR_fit_q_%s.rds", formatC(p0, format = "f", digits = 2))
 }
 
-RunQRModel <- function(p0, RunFresh = TRUE, QuickRun = FALSE, StartingVal, LDiagInit = diag(4)) {
+RunQRModel <- function(p0,
+                       RunFresh = TRUE,
+                       QuickRun = FALSE,
+                       StartingBeta,
+                       StartingSigma = 5,
+                       StartingKappa1,
+                       StartingKappa2,
+                       LDiagInit = diag(4)) {
   RunStartTime <- Sys.time()
   
   fpath <- .qr_fit_file(p0)
@@ -507,12 +514,12 @@ RunQRModel <- function(p0, RunFresh = TRUE, QuickRun = FALSE, StartingVal, LDiag
   Inits <- replicate(
     NCores,
     list(
-      v_rna = matrix(rep(StartingVal, Data$N), nrow = Data$N, byrow = TRUE),
-      beta_rna = StartingVal,
+      v_rna = matrix(rep(StartingBeta, Data$N), nrow = Data$N, byrow = TRUE),
+      beta_rna = StartingBeta,
       gamma_rna = 0,
-      sigma_rna_resid = 5,
-      kappa_left = 2,
-      kappa_right = 2,
+      sigma_rna_resid = StartingSigma,
+      kappa_left = StartingKappa1,
+      kappa_right = StartingKappa2,
       L_chol_v_rna = LRawInit,
       .RNG.name = "base::Mersenne-Twister",
       .RNG.seed = sample.int(1e5, 1)
@@ -595,7 +602,7 @@ RunQRModel <- function(p0, RunFresh = TRUE, QuickRun = FALSE, StartingVal, LDiag
         data = c(p0 = p0, Data),
         log_posterior = SEPLogPost,
         lb = SEP_lb, ub = SEP_ub,
-        method = "normal", maxiter = 50000,
+        method = "normal", maxiter = 1000,
         packages = c("stats", "bridgesampling"),
         varlist = c("Data", "SEPLogPost", "SEPPDF", "SEPCDF", "KEP", "LogHalfT"),
         cores = 7
@@ -614,7 +621,7 @@ RunQRModel <- function(p0, RunFresh = TRUE, QuickRun = FALSE, StartingVal, LDiag
         data = c(p0 = p0, Data),
         log_posterior = SKLLogPost,
         lb = SKL_lb, ub = SKL_ub,
-        method = "warp3", maxiter = 50000,
+        method = "warp3", maxiter = 1000,
         packages = c("stats", "bridgesampling"),
         varlist = c("Data", "SKLLogPost", "SKLPDF", "SKLCDF", "LogHalfT"),
         cores = 7
@@ -685,7 +692,8 @@ RunQRModel <- function(p0, RunFresh = TRUE, QuickRun = FALSE, StartingVal, LDiag
 
 RunQR10Model <- RunQRModel(
   p0 = 0.10, RunFresh = FALSE, QuickRun = FALSE,
-  StartingVal = c(9, 0.45, 4.5, 0.1),
+  StartingBeta = c(9, 0.45, 4.5, 0.1),
+  StartingKappa1 = 2, StartingKappa2 = 2, StartingSigma = 1,
   LDiagInit = diag(c(1.5, 15, 0.8, 25))
 )
 max(RunQR10Model$SEPPosterior$PSRF, na.rm = TRUE)
@@ -700,15 +708,17 @@ cat("Total (min):", round(Rt$TotalSeconds/60, 2), "\n")
 
 RunQR25Model <- RunQRModel(
   p0 = 0.25, RunFresh = FALSE, QuickRun = FALSE,
-  StartingVal = c(12.5, 0.35, 6.5, 0.05),
+  StartingBeta = c(12.5, 0.35, 6.5, 0.05),
+  StartingKappa1 = 0.5, StartingKappa2 = 0.9,
   LDiagInit = diag(c(1.5, 15, 0.8, 25))
 )
 max(RunQR25Model$SEPPosterior$PSRF, na.rm = TRUE)
 max(RunQR25Model$SKLPosterior$PSRF, na.rm = TRUE)
 
 RunQR50Model <- RunQRModel(
-  p0 = 0.50, RunFresh = TRUE, QuickRun = FALSE,
-  StartingVal = c(12.5, 0.35, 6.5, 0.05),
+  p0 = 0.50, RunFresh = FALSE, QuickRun = FALSE,
+  StartingBeta = c(12.5, 0.35, 6.5, 0.05),
+  StartingKappa1 = 0.9, StartingKappa2 = 0.7,
   LDiagInit = diag(c(1.5, 15, 0.8, 25))
 )
 max(RunQR50Model$SEPPosterior$PSRF, na.rm = TRUE)
@@ -723,7 +733,8 @@ cat("Total (min):", round(Rt$TotalSeconds/60, 2), "\n")
 
 RunQR75Model <- RunQRModel(
   p0 = 0.75, RunFresh = FALSE, QuickRun = FALSE,
-  StartingVal = c(13.5, 0.35, 7.5, 0.05),
+  StartingBeta = c(13.5, 0.35, 7.5, 0.05),
+  StartingKappa1 = 2, StartingKappa2 = 2, StartingSigma = 1,
   LDiagInit = diag(c(1.5, 15, 0.8, 25))
 )
 max(RunQR75Model$SEPPosterior$PSRF, na.rm = TRUE)
@@ -731,7 +742,8 @@ max(RunQR75Model$SKLPosterior$PSRF, na.rm = TRUE)
 
 RunQR90Model <- RunQRModel(
   p0 = 0.90, RunFresh = FALSE, QuickRun = FALSE,
-  StartingVal = c(14.5, 0.35, 9.5, 0.05),
+  StartingBeta = c(14.5, 0.35, 9.5, 0.05),
+  StartingKappa1 = 2, StartingKappa2 = 2, StartingSigma = 2,
   LDiagInit = diag(c(1.5, 15, 0.8, 25))
 )
 max(RunQR90Model$SEPPosterior$PSRF, na.rm = TRUE)
@@ -1772,7 +1784,7 @@ QrSensFitFile <- function(P0) {
   sprintf("Manuscript/Output/QR_fit_q_%s_PriorSens.rds", formatC(P0, format = "f", digits = 2))
 }
 
-RunQRPriorSens <- function(P0, RunFresh = FALSE, QuickRun = FALSE, StartingVal, InvSigmaInit = diag(1, 4)) {
+RunQRPriorSens <- function(P0, RunFresh = FALSE, QuickRun = FALSE, StartingBeta, InvSigmaInit = diag(1, 4)) {
   Fpath <- QrSensFitFile(P0)
   
   if (!RunFresh && file.exists(Fpath)) {
@@ -1789,8 +1801,8 @@ RunQRPriorSens <- function(P0, RunFresh = FALSE, QuickRun = FALSE, StartingVal, 
   
   MakeInits <- function(ModelKey) {
     Base <- list(
-      v_rna = matrix(rep(StartingVal, Data$N), nrow = Data$N, byrow = TRUE),
-      beta_rna = StartingVal,
+      v_rna = matrix(rep(StartingBeta, Data$N), nrow = Data$N, byrow = TRUE),
+      beta_rna = StartingBeta,
       gamma_rna = 0,
       sigma_rna_resid = 1,
       inv_Sigma_v_rna = InvSigmaInit,
@@ -1849,7 +1861,7 @@ StartMap <- list(
 
 SensRuns <- lapply(QuantileLevels, function(P0) {
   Qn <- sprintf("%.2f", P0)
-  RunQRPriorSens(P0 = P0, RunFresh = FALSE, QuickRun = FALSE, StartingVal = StartMap[[Qn]])
+  RunQRPriorSens(P0 = P0, RunFresh = FALSE, QuickRun = FALSE, StartingBeta = StartMap[[Qn]])
 })
 names(SensRuns) <- sprintf("%.2f", QuantileLevels)
 
@@ -1998,3 +2010,410 @@ print(
   include.colnames = FALSE,
   sanitize.text.function = identity
 )
+
+## ============================================================
+## Primary vs sensitivity overlays for the RAW profile plots
+## ============================================================
+
+GetPosteriorParamMatrixOverlay <- function(RunObj, ModelKey) {
+  SampleNames <- if (ModelKey == "SEP") {
+    c("SEPMCMCSamples", "SEPMcmc")
+  } else {
+    c("SKLMCMCSamples", "SKLMcmc")
+  }
+  
+  FoundNames <- SampleNames[vapply(
+    SampleNames,
+    function(Name) !is.null(RunObj[[Name]]),
+    logical(1)
+  )]
+  
+  if (length(FoundNames) == 0) {
+    stop("Missing MCMC samples for ", ModelKey, ".", call. = FALSE)
+  }
+  
+  Samples <- RunObj[[FoundNames[1]]]
+  KeepCols <- c(
+    "beta_rna[1]",
+    "beta_rna[2]",
+    "beta_rna[3]",
+    "beta_rna[4]",
+    "gamma_rna"
+  )
+  
+  MatList <- lapply(Samples, function(Chain) {
+    Mat <- as.matrix(Chain)
+    MissingCols <- setdiff(KeepCols, colnames(Mat))
+    
+    if (length(MissingCols) > 0) {
+      stop(
+        "Posterior samples missing columns: ",
+        paste(MissingCols, collapse = ", "),
+        call. = FALSE
+      )
+    }
+    
+    Mat[, KeepCols, drop = FALSE]
+  })
+  
+  do.call(rbind, MatList)
+}
+
+BuildProfileBandsOverlay <- function(RunByQuantile,
+                                     QuantileNames,
+                                     ModelKey,
+                                     Times,
+                                     Cd4Intercept = median(Data$cd4),
+                                     Cd4Slope = 0.001,
+                                     Prob = 0.95) {
+  Bands <- lapply(QuantileNames, function(QuantileName) {
+    ParamMat <- GetPosteriorParamMatrixOverlay(
+      RunObj = RunByQuantile[[QuantileName]],
+      ModelKey = ModelKey
+    )
+    
+    PopSamples(
+      mcmc_mat = ParamMat,
+      times = Times,
+      cd4_intercept = Cd4Intercept,
+      cd4_slope = Cd4Slope,
+      prob = Prob
+    )
+  })
+  
+  names(Bands) <- QuantileNames
+  Bands
+}
+
+BuildPrimarySensitivityOverlayData <- function(PrimaryRuns,
+                                               SensitivityRuns,
+                                               QuantileNames,
+                                               Times = times,
+                                               Cd4Intercept = median(Data$cd4),
+                                               Cd4Slope = 0.001,
+                                               Prob = 0.95) {
+  PrimarySklBands <- BuildProfileBandsOverlay(
+    RunByQuantile = PrimaryRuns,
+    QuantileNames = QuantileNames,
+    ModelKey = "SKL",
+    Times = Times,
+    Cd4Intercept = Cd4Intercept,
+    Cd4Slope = Cd4Slope,
+    Prob = Prob
+  )
+  
+  SensitivitySklBands <- BuildProfileBandsOverlay(
+    RunByQuantile = SensitivityRuns,
+    QuantileNames = QuantileNames,
+    ModelKey = "SKL",
+    Times = Times,
+    Cd4Intercept = Cd4Intercept,
+    Cd4Slope = Cd4Slope,
+    Prob = Prob
+  )
+  
+  PrimarySepBands <- BuildProfileBandsOverlay(
+    RunByQuantile = PrimaryRuns,
+    QuantileNames = QuantileNames,
+    ModelKey = "SEP",
+    Times = Times,
+    Cd4Intercept = Cd4Intercept,
+    Cd4Slope = Cd4Slope,
+    Prob = Prob
+  )
+  
+  SensitivitySepBands <- BuildProfileBandsOverlay(
+    RunByQuantile = SensitivityRuns,
+    QuantileNames = QuantileNames,
+    ModelKey = "SEP",
+    Times = Times,
+    Cd4Intercept = Cd4Intercept,
+    Cd4Slope = Cd4Slope,
+    Prob = Prob
+  )
+  
+  BindBands <- function(Bands, ModelLabel, AnalysisLabel) {
+    do.call(rbind, lapply(QuantileNames, function(QuantileName) {
+      BandDf <- Bands[[QuantileName]]
+      
+      data.frame(
+        Time = BandDf$time,
+        MuMedian = BandDf$mu_median,
+        MuLower = BandDf$mu_lower,
+        MuUpper = BandDf$mu_upper,
+        Quantile = QuantileName,
+        Model = ModelLabel,
+        Analysis = AnalysisLabel,
+        row.names = NULL
+      )
+    }))
+  }
+  
+  OverlayDf <- rbind(
+    BindBands(PrimarySklBands, "SKL-QMM", "Primary"),
+    BindBands(SensitivitySklBands, "SKL-QMM", "Sensitivity"),
+    BindBands(PrimarySepBands, "SEP-QMM", "Primary"),
+    BindBands(SensitivitySepBands, "SEP-QMM", "Sensitivity")
+  )
+  
+  OverlayDf$Quantile <- factor(OverlayDf$Quantile, levels = QuantileNames)
+  OverlayDf$Model <- factor(OverlayDf$Model, levels = c("SKL-QMM", "SEP-QMM"))
+  OverlayDf$Analysis <- factor(OverlayDf$Analysis, levels = c("Primary", "Sensitivity"))
+  
+  invisible(list(
+    OverlayDf = OverlayDf,
+    PrimarySklBands = PrimarySklBands,
+    SensitivitySklBands = SensitivitySklBands,
+    PrimarySepBands = PrimarySepBands,
+    SensitivitySepBands = SensitivitySepBands
+  ))
+}
+
+ProfileColors <- c(
+  "Primary" = "#6A3D9A",
+  "Sensitivity" = "#E66101"
+)
+
+ProfileLineTypes <- c(
+  "Primary" = "solid",
+  "Sensitivity" = "dashed"
+)
+
+PlotPrimarySensitivityByQuantile <- function(OverlayDf,
+                                             QuantileName,
+                                             PdfFile,
+                                             Width = 10.5,
+                                             Height = 5.2,
+                                             XBreakBy = 14,
+                                             XTextSize = 12) {
+  PlotDf <- OverlayDf[OverlayDf$Quantile == QuantileName, , drop = FALSE]
+  
+  dir.create(dirname(PdfFile), recursive = TRUE, showWarnings = FALSE)
+  
+  PlotObj <- ggplot() +
+    geom_ribbon(
+      data = PlotDf,
+      aes(
+        x = Time,
+        ymin = MuLower,
+        ymax = MuUpper,
+        group = Analysis,
+        fill = Analysis,
+        colour = Analysis,
+        linetype = Analysis
+      ),
+      alpha = 0.18,
+      linewidth = 0.45
+    ) +
+    geom_line(
+      data = PlotDf,
+      aes(
+        x = Time,
+        y = MuMedian,
+        group = Analysis,
+        colour = Analysis,
+        linetype = Analysis
+      ),
+      linewidth = 0.80
+    ) +
+    facet_wrap(~Model, nrow = 1) +
+    scale_fill_manual(
+      name = "Analysis",
+      values = ProfileColors
+    ) +
+    scale_color_manual(
+      name = "Analysis",
+      values = ProfileColors
+    ) +
+    scale_linetype_manual(
+      name = "Analysis",
+      values = ProfileLineTypes
+    ) +
+    scale_x_continuous(breaks = seq(0, max(PlotDf$Time), by = XBreakBy)) +
+    labs(
+      x = "Day",
+      y = expression(log[10] ~ RNA ~ Copies/mL)
+    ) +
+    theme_bw(base_size = 18) +
+    theme(
+      panel.grid = element_blank(),
+      panel.border = element_blank(),
+      axis.line = element_line(colour = "black"),
+      axis.line.y.right = element_blank(),
+      axis.line.x.top = element_blank(),
+      strip.text = element_text(size = 14),
+      axis.text.x = element_text(size = XTextSize),
+      legend.position = "bottom"
+    ) +
+    guides(
+      fill = guide_legend(order = 1),
+      colour = guide_legend(order = 1),
+      linetype = guide_legend(order = 1)
+    )
+  
+  ggsave(PdfFile, PlotObj, width = Width, height = Height)
+  
+  PlotObj
+}
+
+PlotPrimarySensitivitySinglePanel <- function(OverlayDf,
+                                              QuantileName,
+                                              ModelLabel,
+                                              PdfFile,
+                                              Width = 7,
+                                              Height = 6,
+                                              XBreakBy = 14,
+                                              XTextSize = 14) {
+  PlotDf <- OverlayDf[
+    OverlayDf$Quantile == QuantileName &
+      OverlayDf$Model == ModelLabel,
+    ,
+    drop = FALSE
+  ]
+  
+  dir.create(dirname(PdfFile), recursive = TRUE, showWarnings = FALSE)
+  
+  PlotObj <- ggplot() +
+    geom_ribbon(
+      data = PlotDf,
+      aes(
+        x = Time,
+        ymin = MuLower,
+        ymax = MuUpper,
+        group = Analysis,
+        fill = Analysis,
+        colour = Analysis,
+        linetype = Analysis
+      ),
+      alpha = 0.18,
+      linewidth = 0.45
+    ) +
+    geom_line(
+      data = PlotDf,
+      aes(
+        x = Time,
+        y = MuMedian,
+        group = Analysis,
+        colour = Analysis,
+        linetype = Analysis
+      ),
+      linewidth = 0.80
+    ) +
+    scale_fill_manual(
+      name = "Analysis",
+      values = ProfileColors
+    ) +
+    scale_color_manual(
+      name = "Analysis",
+      values = ProfileColors
+    ) +
+    scale_linetype_manual(
+      name = "Analysis",
+      values = ProfileLineTypes
+    ) +
+    scale_x_continuous(breaks = seq(0, max(PlotDf$Time), by = XBreakBy)) +
+    labs(
+      x = "Day",
+      y = expression(log[10] ~ RNA ~ Copies/mL)
+    ) +
+    theme_bw(base_size = 22) +
+    theme(
+      panel.grid = element_blank(),
+      panel.border = element_blank(),
+      axis.line = element_line(colour = "black"),
+      axis.line.y.right = element_blank(),
+      axis.line.x.top = element_blank(),
+      axis.text.x = element_text(size = XTextSize),
+      legend.position = "bottom"
+    ) +
+    guides(
+      fill = guide_legend(order = 1),
+      colour = guide_legend(order = 1),
+      linetype = guide_legend(order = 1)
+    )
+  
+  ggsave(PdfFile, PlotObj, width = Width, height = Height)
+  
+  PlotObj
+}
+for (QuantileName in QuantileNames) {
+  PlotPrimarySensitivityByQuantile(
+    OverlayDf = PrimarySensitivityProfiles$OverlayDf,
+    QuantileName = QuantileName,
+    PdfFile = sprintf(
+      "Manuscript/Output/ACTG315_Primary_vs_Sensitivity_profile_q_%s.pdf",
+      QuantileName
+    ),
+    Width = 10.5,
+    Height = 5.2,
+    XBreakBy = 14,
+    XTextSize = 12
+  )
+}
+
+for (QuantileName in QuantileNames) {
+  for (ModelLabel in c("SKL-QMM", "SEP-QMM")) {
+    ModelTag <- if (ModelLabel == "SKL-QMM") "SKL" else "SEP"
+    
+    PlotPrimarySensitivitySinglePanel(
+      OverlayDf = PrimarySensitivityProfiles$OverlayDf,
+      QuantileName = QuantileName,
+      ModelLabel = ModelLabel,
+      PdfFile = sprintf(
+        "Manuscript/Output/ACTG315_%s_Primary_vs_Sensitivity_profile_q_%s.pdf",
+        ModelTag,
+        QuantileName
+      ),
+      Width = 7,
+      Height = 6,
+      XBreakBy = 14,
+      XTextSize = 14
+    )
+  }
+}
+
+PrimarySensitivityProfiles <- BuildPrimarySensitivityOverlayData(
+  PrimaryRuns = RunByQuantile,
+  SensitivityRuns = SensRuns,
+  QuantileNames = QuantileNames,
+  Times = times,
+  Cd4Intercept = median(Data$cd4),
+  Cd4Slope = 0.001,
+  Prob = 0.95
+)
+
+for (QuantileName in QuantileNames) {
+  PlotPrimarySensitivityByQuantile(
+    OverlayDf = PrimarySensitivityProfiles$OverlayDf,
+    QuantileName = QuantileName,
+    PdfFile = sprintf(
+      "Manuscript/Output/ACTG315_Primary_vs_Sensitivity_profile_q_%s.pdf",
+      QuantileName
+    ),
+    Width = 10.5,
+    Height = 5.2,
+    XBreakBy = 14,
+    XTextSize = 12
+  )
+}
+
+for (QuantileName in QuantileNames) {
+  for (ModelLabel in c("SKL-QMM", "SEP-QMM")) {
+    ModelTag <- if (ModelLabel == "SKL-QMM") "SKL" else "SEP"
+    
+    PlotPrimarySensitivitySinglePanel(
+      OverlayDf = PrimarySensitivityProfiles$OverlayDf,
+      QuantileName = QuantileName,
+      ModelLabel = ModelLabel,
+      PdfFile = sprintf(
+        "Manuscript/Output/ACTG315_%s_Primary_vs_Sensitivity_profile_q_%s.pdf",
+        ModelTag,
+        QuantileName
+      ),
+      Width = 7,
+      Height = 6,
+      XBreakBy = 14,
+      XTextSize = 14
+    )
+  }
+}
